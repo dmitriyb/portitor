@@ -3,14 +3,13 @@ package main
 import (
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/dmitriyb/portitor/internal/config"
+	"github.com/dmitriyb/portitor/internal/flock"
 	"github.com/dmitriyb/portitor/internal/git"
 )
 
@@ -66,7 +65,7 @@ func refreshDefaultBranch(bare string) error {
 	timeout := s.ServeRefreshTimeoutOrDefault()
 
 	start := time.Now()
-	release, err := acquireFlockTimeout(filepath.Join(bare, mirrorRefreshLockFile), timeout)
+	release, err := flock.AcquireTimeout(filepath.Join(bare, mirrorRefreshLockFile), timeout)
 	if err != nil {
 		return fmt.Errorf("refresh %s: %w", name, err)
 	}
@@ -91,39 +90,4 @@ func refreshDefaultBranch(bare string) error {
 		return fmt.Errorf("fetch %s %s: %w", remote, def, err)
 	}
 	return nil
-}
-
-// acquireFlockTimeout takes an exclusive advisory flock on path (created if
-// absent, 0600), bounded by timeout. flock(2) has no built-in timeout, so the
-// blocking acquire races in a goroutine against a timer: on timeout this
-// returns immediately with an error, WITHOUT stopping the goroutine — it is
-// left blocked on LOCK_EX (and f stays open) until the current holder
-// releases, at which point the acquire silently succeeds into a value
-// nothing reads and f is never closed here (reclaimed only when the process
-// exits, or whenever the GC finalizer happens to close the now-unreferenced
-// *os.File). That leak is safe ONLY because this codepath's caller returns 1
-// on this error, so the whole portitor process — one per SSH connection —
-// exits within microseconds; the leaked fd and goroutine die with it. Reusing
-// this helper from a long-lived process would leak a real fd and goroutine
-// per timeout and must not be done without adding cancellation.
-func acquireFlockTimeout(path string, timeout time.Duration) (func(), error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("open lock %s: %w", path, err)
-	}
-	acquired := make(chan error, 1)
-	go func() { acquired <- syscall.Flock(int(f.Fd()), syscall.LOCK_EX) }()
-	select {
-	case err := <-acquired:
-		if err != nil {
-			f.Close()
-			return nil, fmt.Errorf("lock %s: %w", path, err)
-		}
-		return func() {
-			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-			_ = f.Close()
-		}, nil
-	case <-time.After(timeout):
-		return nil, fmt.Errorf("lock %s: timed out after %s waiting for a concurrent refresh to finish", path, timeout)
-	}
 }

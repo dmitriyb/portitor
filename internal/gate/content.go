@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -249,15 +250,7 @@ func semanticViolations(repoDir, ref, commit string, parents []string, role stri
 		if !exists {
 			return map[string]rules.Record{}, nil, nil
 		}
-		key := f.Path + ":" + oid
-		if recs, ok := recCache[key]; ok {
-			return recs, nil, nil
-		}
-		content, err := blobContent(repoDir, oid)
-		if err != nil {
-			return nil, nil, err
-		}
-		recs, err := check.Records(f.Check, content)
+		recs, err := fileRecords(repoDir, f, oid, recCache)
 		if err != nil {
 			var rej *check.ContentRejectedError
 			if errors.As(err, &rej) {
@@ -270,7 +263,6 @@ func semanticViolations(repoDir, ref, commit string, parents []string, role stri
 			}
 			return nil, nil, fmt.Errorf("%s (%s side of %s): %w", f.Path, side, shortSHA(commit), err)
 		}
-		recCache[key] = recs
 		return recs, nil, nil
 	}
 
@@ -284,6 +276,21 @@ func semanticViolations(repoDir, ref, commit string, parents []string, role stri
 	}
 
 	units := f.DeltaUnits(oldRecs, newRecs)
+	if len(parents) > 1 {
+		parentRecs := make([]map[string]rules.Record, 0, len(parents))
+		for i, p := range parents {
+			pOID, pExists, err := blobAt(repoDir, p, f.Path)
+			if err != nil {
+				return nil, err
+			}
+			recs, vs, err := sideRecords(pOID, pExists, fmt.Sprintf("parent %d", i+1))
+			if err != nil || len(vs) > 0 {
+				return vs, err
+			}
+			parentRecs = append(parentRecs, recs)
+		}
+		units = unitsFromNoParent(units, newRecs, parentRecs)
+	}
 	var out []Violation
 	for _, d := range f.Evaluate(units, role) {
 		out = append(out, Violation{
@@ -293,6 +300,50 @@ func semanticViolations(repoDir, ref, commit string, parents []string, role stri
 		})
 	}
 	return out, nil
+}
+
+// fileRecords extracts one blob's records through the file's check command,
+// cached per path and blob. A *check.ContentRejectedError is returned as is.
+func fileRecords(repoDir string, f *rules.CompiledFile, oid string, recCache map[string]map[string]rules.Record) (map[string]rules.Record, error) {
+	key := f.Path + ":" + oid
+	if recs, ok := recCache[key]; ok {
+		return recs, nil
+	}
+	content, err := blobContent(repoDir, oid)
+	if err != nil {
+		return nil, err
+	}
+	recs, err := check.Records(f.Check, content)
+	if err != nil {
+		return nil, err
+	}
+	recCache[key] = recs
+	return recs, nil
+}
+
+// unitsFromNoParent keeps a merge's change units whose record came from no
+// parent: an added or changed record equal to its value in some parent, and a
+// removed record absent in some parent, came from an already-authorized parent.
+func unitsFromNoParent(units []rules.Unit, newRecs map[string]rules.Record, parentRecs []map[string]rules.Record) []rules.Unit {
+	var kept []rules.Unit
+	for _, u := range units {
+		fromParent := false
+		for _, pr := range parentRecs {
+			prev, ok := pr[u.ID]
+			if u.Kind == rules.UnitRecordRemoved {
+				fromParent = !ok
+			} else {
+				fromParent = ok && reflect.DeepEqual(prev, newRecs[u.ID])
+			}
+			if fromParent {
+				break
+			}
+		}
+		if !fromParent {
+			kept = append(kept, u)
+		}
+	}
+	return kept
 }
 
 // blobAt resolves rev:path to a blob oid. Exit status 1 means the path does

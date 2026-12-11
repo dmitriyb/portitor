@@ -76,9 +76,13 @@ receiving repo.
 ### unsigned-or-untrusted-commit
 
 Every commit an update *introduces* must carry a good signature from a signer listed in
-`allowed_signers`. New commits are enumerated with `git rev-list <old>..<new>` (or
-`git rev-list <new> --not --all` for a branch creation, so pre-existing history isn't re-checked).
-Each is verified with:
+`allowed_signers`. New commits are enumerated with `git rev-list <old>..<new> --not <default>`
+(or `git rev-list <new> --not --all` for a branch creation, so pre-existing history isn't
+re-checked). The `--not <default>` term (dropped when the default branch does not exist yet)
+excludes what the default already holds: those commits landed through the merge gate — GitHub
+made them, with a key no `allowed_signers` lists — so a merge of the default into a branch, or a
+rebase onto it, introduces only the branch's own commits. (v0.4.0 enumerated `<old>..<new>` alone
+and refused such a push as `unsigned-or-untrusted-commit`.) Each is verified with:
 
 ```
 git -C <repo> -c gpg.ssh.allowedSignersFile=<allowed_signers> show -s --format=%G?%n%GF%n%GS%n%ce <sha>
@@ -89,7 +93,9 @@ global/system config masked, and the `allowedSignersFile` pin passed **unconditi
 empty configured path yields `%G? == U` for every commit, so a missing trust root fails closed.
 
 `%G?` must be `G` (good signature from a trusted/allowed signer); anything else — `N` (none),
-`B` (bad), `U` (good but signer not in `allowed_signers`), `E` (error) — is a violation. The same
+`B` (bad), `U` (good but signer not in `allowed_signers`), `E` (error) — is a violation, with one
+opt-in exception: a commit `merge_signers` verifies under `landing_queue.mechanical_merge` is
+decided by *landing-merge-not-mechanical* below instead. The same
 call yields `%GF` (the signer key fingerprint, used for role mapping below), `%GS` (the matched
 principal), and `%ce` (the committer email, consumed by the email rule below). A *failure of the
 verification subprocess itself* (git exits non-zero, or the deadline expires) is distinguished
@@ -112,6 +118,57 @@ here. portitor stays mechanism: entries are opaque strings compared byte-exact; 
 verify on which forge is the operator's business. The field is additive (no `format_version`
 bump): the strict decode already makes an older binary refuse a config carrying it — fail-closed
 on mixed versions.
+
+### landing-merge-not-mechanical
+
+Opt-in via `landing_queue.mechanical_merge` (see `arch_config.md`). A landing identity is
+identity-only: it authors no change. It may sign one kind of commit — a merge of the current
+default into the branch at the head of the landing queue (`arch_landing_queue.md`), which the gate
+reproduces: byte-exact outside the conflicted record files, and record-exact inside them. A commit whose verdict against `allowed_signers` is not
+`G` is verified a second time, against `merge_signers` (the same hermetic call, the pin swapped).
+If that verdict is `G`, the commit is accepted only when every condition below holds; each failed
+condition is one `landing-merge-not-mechanical` violation naming it:
+
+- **alone** — it is the only commit the update introduces (a landing identity's push carries one
+  merge and nothing else);
+- **a merge** — it has exactly two parents;
+- **on reviewed work** — its first parent is the update's old tip (`RefUpdate.OldSHA`; a branch
+  creation fails this), so nothing rides along under the landing key;
+- **of the current default** — its second parent is the receiving repo's current default tip.
+  The mirror refreshes that ref from upstream before every served fetch, so a box that fetched
+  through portitor merged exactly that tip; if upstream moved outside portitor since, the merge is
+  still accepted here, GitHub then reports the PR behind, and `pr merge` refuses it as not `CLEAN`;
+- **on the head's branch** — the ref is `refs/heads/<head ref>` of the queue's first entry whose
+  lease is live. The gate reads the queue file only (it does not call GitHub), so a head merged
+  outside portitor stays head until its lease lapses;
+- **reproduced** — its tree is the merge the gate recomputes (below).
+
+Everything else applies as to any commit: the committer-email allowlist, and the content rules
+under the role `Config.Roles` gives the merge signer's fingerprint. With `mechanical_merge` off (or
+the block absent) `merge_signers` is never read, and such a commit is `unsigned-or-untrusted-commit`.
+
+**The recomputed merge** compares records, not bytes, and parses no format.
+`git merge-tree --write-tree -z --no-messages <first> <second>` (git ≥ 2.38) yields the merged
+tree and, for each conflicted path, its stage entries. Then:
+
+- every path of the commit's tree outside the conflicted set must equal merge-tree's tree
+  (`git diff-tree -r --no-renames` between the two lists nothing else);
+- each conflicted path must be a file declared under `content_rules.semantic`, with stages 1, 2
+  and 3 (base, ours, theirs) all present under one mode, and the commit must carry the file with
+  that mode; any other conflict — an undeclared path, an add/delete or mode conflict — refuses;
+- the stage blobs and the commit's blob are each read through the file's check command (the
+  content rules' record extraction, `arch_content_rules.md`), and the commit's records must equal
+  the **record-wise merge**, decided per id: changed on one side only → that side's record
+  (adding or removing it included); changed on both sides to the same value → that value; changed
+  on both sides differently → a conflict, and the push is refused naming the id.
+
+What the record comparison does not see is the landing identity's to choose: whatever of a
+record file its check command does not surface (line order, formatting, ignored content), and the
+commit message. A deployment that needs those fixed has its check command reject a non-canonical
+file, which then fails on the pushed side.
+
+The box applies the same rule as a git merge driver. The gate is the arbiter: if the two ever
+diverge, the push is refused and the PR goes to a fixer — a wrong merge never lands.
 
 ## Atomicity & reporting
 
@@ -160,7 +217,8 @@ carrying `role_rules` fails validation loudly rather than having its rules silen
 Opt-in via `Config.RequireUpToDateWithDefault`. For a non-default ref update, the new tip must be a
 descendant of the current default branch (`git merge-base --is-ancestor <default> <new>`); otherwise
 a `stale-base` violation forces a rebase before the work can land. The default branch is exempt, and
-the check is skipped entirely when the flag is unset.
+the check is skipped entirely when the flag is unset. A landing merge (above) satisfies it by
+construction: its second parent is the default tip.
 
 ## Forwarding (`post-receive`)
 

@@ -3,7 +3,8 @@
 The gate (`pre-receive`) inspects the objects being landed, delegating the crypto to git and deciding fail-closed — any internal error rejects the whole push:
 
 - **Deterministic verification.** Every portitor git call disables replace-object substitution; the gate's fact-gathering runs hermetically (ambient git config masked) and pins the `allowed_signers` trust root unconditionally, so a verdict is a function of the push, the repo, and the config — never machine state.
-- **Signed by an allowed signer.** Each introduced commit must carry `%G? == G`; its `%GF` fingerprint maps to a role.
+- **Signed by an allowed signer.** Each introduced commit must carry `%G? == G`; its `%GF` fingerprint maps to a role. Commits the default branch already holds are not re-checked: they landed through the merge gate.
+- **Landing queue** (opt-in). With `landing_queue`, merges land one at a time: a landing role registers its PR, and `pr merge` lands only the queue's head. The queue is one file in the bare mirror, re-derived from it and GitHub on every operation. With `mechanical_merge`, the landing key — listed in `merge_signers`, never `allowed_signers` — may sign one kind of commit, a merge of the current default into the head's branch, accepted only when the gate recomputes it exactly (record files compared record by record).
 - **Committer email allowlist** (opt-in). When `allowed_committer_emails` is set, each introduced commit's `%ce` must be listed (byte-exact), independent of the signature verdict.
 - **Branch namespace only.** Only `refs/heads/<name>` is accepted; the default branch is never a push target; other namespaces (tags, notes, `refs/replace/*`) are refused.
 - **Content rules** gate file operations and record transitions by role (see `configuration.md`).

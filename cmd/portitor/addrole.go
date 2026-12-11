@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/dmitriyb/portitor/internal/config"
+	"github.com/dmitriyb/portitor/internal/signers"
 )
 
 // roleNameRe guards a role label: non-empty, no whitespace or path separators.
@@ -98,9 +99,31 @@ func addRoleRun(repoV, roleV, fpV, pubV string) int {
 		defer unlockSigners()
 	}
 
+	// With mechanical_merge, a landing key goes to merge_signers: its own file,
+	// its own lock, taken after the allowed_signers lock (fixed order).
+	var mergeSigners string
+	mechanicalMerge := s.LandingQueue != nil && s.LandingQueue.MechanicalMerge
+	if s.LandingQueue != nil && s.LandingQueue.MergeSigners != "" {
+		mergeSigners = s.LandingQueue.MergeSigners
+		if err := os.MkdirAll(filepath.Dir(mergeSigners), 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "add-role: %v\n", err)
+			return 1
+		}
+		unlockMerge, err := acquireLock(mergeSigners + ".lock")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "add-role: %v\n", err)
+			return 1
+		}
+		defer unlockMerge()
+	}
+
 	// Signing-vs-identity classification is config, not code (portitor ships
 	// no role names): the repo's identity_only_roles list decides.
 	identityOnly := s.IdentityOnly(*role)
+	signersFile, signersName := s.AllowedSigners, "allowed_signers"
+	if identityOnly {
+		signersFile, signersName = mergeSigners, "merge_signers"
+	}
 
 	// ---- validate --pub BEFORE any write (so a bad pub never mutates state) ----
 	var (
@@ -109,8 +132,12 @@ func addRoleRun(repoV, roleV, fpV, pubV string) int {
 		havePub    bool
 	)
 	if *pub != "" {
-		if identityOnly {
+		if identityOnly && !mechanicalMerge {
 			fmt.Fprintf(os.Stderr, "add-role: role %q is identity-only; refusing --pub (its key must never gain commit-signing trust)\n", *role)
+			return 1
+		}
+		if identityOnly && mergeSigners == "" {
+			fmt.Fprintf(os.Stderr, "add-role: role %q is identity-only and landing_queue.merge_signers is empty; nowhere to write its landing key\n", *role)
 			return 1
 		}
 		gotFP, err := sshKeygenFingerprint(*pub)
@@ -145,13 +172,28 @@ func addRoleRun(repoV, roleV, fpV, pubV string) int {
 		}
 	}
 
+	// ---- landing-key-onto-signing-role guard (exit 1, before any write) ----
+	// The mirror of the guard above: a key in merge_signers bound to a signing
+	// role would be both a landing key and an author.
+	if !identityOnly && mergeSigners != "" {
+		landing, err := allowedSignersHasFingerprint(mergeSigners, *fp)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "add-role: %v\n", err)
+			return 1
+		}
+		if landing {
+			fmt.Fprintf(os.Stderr, "add-role: fingerprint %s is a landing key in merge_signers; refusing to bind it to signing role %q (reconcile merge_signers first)\n", *fp, *role)
+			return 1
+		}
+	}
+
 	// ---- decide what changes ----
 	cur := s.Roles[*fp]
 	roleChanged := cur != *role
 
 	needAppend := false
 	if havePub {
-		present, err := allowedSignersHasBlob(s.AllowedSigners, pubKeyData)
+		present, err := allowedSignersHasBlob(signersFile, pubKeyData)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "add-role: %v\n", err)
 			return 1
@@ -197,8 +239,8 @@ func addRoleRun(repoV, roleV, fpV, pubV string) int {
 	// ---- append the trusted signer line (atomic, deduped) ----
 	if needAppend {
 		line := fmt.Sprintf("%s namespaces=\"git\" %s %s\n", *role, pubKeyType, pubKeyData)
-		if err := appendAllowedSigner(s.AllowedSigners, line); err != nil {
-			fmt.Fprintf(os.Stderr, "add-role: update allowed_signers: %v\n", err)
+		if err := appendAllowedSigner(signersFile, line); err != nil {
+			fmt.Fprintf(os.Stderr, "add-role: update %s: %v\n", signersName, err)
 			return 1
 		}
 	}
@@ -227,7 +269,7 @@ func addRoleRun(repoV, roleV, fpV, pubV string) int {
 		status = "role unchanged"
 	}
 	if needAppend {
-		status += ", +allowed_signers"
+		status += ", +" + signersName
 	}
 	fmt.Printf("add-role: %s %s -> %s (%s)\n", *repo, *fp, *role, status)
 	return 0
@@ -316,123 +358,7 @@ func pubKeyBlob(pubPath string) (keyType, keyData string, ok bool) {
 	if err != nil {
 		return "", "", false
 	}
-	return keyBlobFromFields(strings.Fields(strings.TrimSpace(string(b))))
-}
-
-// keyBlobFromFields finds the "<keytype> <keydata>" pair inside a pub-key line's
-// token stream (which may carry a trailing comment after the key blob). A pub file
-// has no leading principal, so the keytype is found by scanning from the first field.
-func keyBlobFromFields(f []string) (keyType, keyData string, ok bool) {
-	return keyBlobFromFieldsAt(f, 0)
-}
-
-// signerLineKeyBlob extracts the "<keytype> <keydata>" pair from an allowed_signers
-// line, parsed POSITIONALLY: field[0] is the principal (here, the role name),
-// optionally followed by options tokens, then the keytype/keydata pair. The keytype
-// search therefore starts at index 1, never 0 — otherwise a keytype-shaped principal
-// (a role literally named e.g. "sk-agent" or "ssh-bot", all of which pass roleNameRe)
-// would be mis-read as the keytype and the real key blob mis-identified, which would
-// silently defeat the identity-only rebind guard (allowedSignersHasFingerprint).
-func signerLineKeyBlob(f []string) (keyType, keyData string, ok bool) {
-	return keyBlobFromFieldsAt(f, 1)
-}
-
-// keyBlobFromFieldsAt finds the first "<keytype> <keydata>" pair at or after index
-// start.
-func keyBlobFromFieldsAt(f []string, start int) (keyType, keyData string, ok bool) {
-	kt, kd, _, ok := keyBlobFromFieldsAtIdx(f, start)
-	return kt, kd, ok
-}
-
-// keyBlobFromFieldsAtIdx is keyBlobFromFieldsAt returning also the keytype's
-// index (so callers can inspect the options region before it).
-func keyBlobFromFieldsAtIdx(f []string, start int) (keyType, keyData string, idx int, ok bool) {
-	for i := start; i < len(f); i++ {
-		if isKeyType(f[i]) && i+1 < len(f) {
-			return f[i], f[i+1], i, true
-		}
-	}
-	return "", "", 0, false
-}
-
-// signerEntry is one parsed allowed_signers line, per the consumer's grammar:
-// principal first, then options, then the keytype+keydata pair.
-type signerEntry struct {
-	keyType, keyData string
-	certAuthority    bool
-	gitNamespace     bool // namespaces option absent, or listing "git"
-	timeBoxed        bool // valid-after / valid-before present
-}
-
-// live reports whether the entry would actually verify a git signature today,
-// durably: git-namespace-valid and not time-boxed. Dedup counts ONLY live
-// entries — a key blob appearing in a comment, a non-git-namespace line, or a
-// time-boxed entry must not suppress appending the durable line the consumer
-// needs.
-func (e signerEntry) live() bool { return e.gitNamespace && !e.timeBoxed && !e.certAuthority }
-
-// parseSignerLine parses one line. ok is false for blank lines, comments, and
-// lines with no positional key blob (they cannot be keys the consumer trusts).
-func parseSignerLine(line string) (signerEntry, bool) {
-	trimmed := strings.TrimSpace(line)
-	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-		return signerEntry{}, false
-	}
-	f := strings.Fields(trimmed)
-	kt, kd, idx, ok := keyBlobFromFieldsAtIdx(f, 1)
-	if !ok {
-		return signerEntry{}, false
-	}
-	e := signerEntry{keyType: kt, keyData: kd, gitNamespace: true}
-	// The options region (fields between the principal and the keytype) is
-	// itself a single comma-separated list per the allowed_signers grammar
-	// (e.g. `cert-authority,namespaces="git"`), and option values may be quoted
-	// and contain commas. Split each field on commas OUTSIDE quotes so a
-	// compound option token cannot hide cert-authority from the guard.
-	for _, field := range f[1:idx] {
-		for _, opt := range splitOptions(field) {
-			lower := strings.ToLower(opt)
-			switch {
-			case lower == "cert-authority":
-				e.certAuthority = true
-			case strings.HasPrefix(lower, "namespaces="):
-				val := strings.Trim(opt[len("namespaces="):], `"`)
-				e.gitNamespace = false
-				for _, ns := range strings.Split(val, ",") {
-					if strings.EqualFold(strings.TrimSpace(ns), "git") {
-						e.gitNamespace = true
-						break
-					}
-				}
-			case strings.HasPrefix(lower, "valid-after="), strings.HasPrefix(lower, "valid-before="):
-				e.timeBoxed = true
-			}
-		}
-	}
-	return e, true
-}
-
-// splitOptions splits an allowed_signers options field on commas that are not
-// inside a double-quoted value (a quoted namespaces list like "git,file" stays
-// one option).
-func splitOptions(s string) []string {
-	var out []string
-	var cur strings.Builder
-	inQuote := false
-	for _, r := range s {
-		switch {
-		case r == '"':
-			inQuote = !inQuote
-			cur.WriteRune(r)
-		case r == ',' && !inQuote:
-			out = append(out, cur.String())
-			cur.Reset()
-		default:
-			cur.WriteRune(r)
-		}
-	}
-	out = append(out, cur.String())
-	return out
+	return signers.KeyBlob(strings.Fields(strings.TrimSpace(string(b))))
 }
 
 // acquireLock takes an exclusive advisory flock on path (created 0600),
@@ -452,12 +378,6 @@ func acquireLock(path string) (func(), error) {
 	}, nil
 }
 
-func isKeyType(tok string) bool {
-	return strings.HasPrefix(tok, "ssh-") ||
-		strings.HasPrefix(tok, "ecdsa-") ||
-		strings.HasPrefix(tok, "sk-")
-}
-
 // allowedSignersHasBlob reports whether the allowed_signers file already carries
 // a LIVE entry with the given key blob (dedup per the consumer's grammar: a
 // blob appearing only in a comment, a non-git-namespace line, or a time-boxed
@@ -475,8 +395,8 @@ func allowedSignersHasBlob(path, keyData string) (bool, error) {
 		return false, fmt.Errorf("read allowed_signers %s: %w", path, err)
 	}
 	for _, line := range strings.Split(string(b), "\n") {
-		e, ok := parseSignerLine(line)
-		if ok && e.live() && e.keyData == keyData {
+		e, ok := signers.ParseLine(line)
+		if ok && e.Live() && e.KeyData == keyData {
 			return true, nil
 		}
 	}
@@ -507,14 +427,14 @@ func allowedSignersHasFingerprint(path, fp string) (bool, error) {
 		return false, fmt.Errorf("read allowed_signers %s: %w", path, err)
 	}
 	for _, line := range strings.Split(string(b), "\n") {
-		e, ok := parseSignerLine(line)
+		e, ok := signers.ParseLine(line)
 		if !ok {
 			continue
 		}
-		if e.certAuthority {
+		if e.CertAuthority {
 			return false, fmt.Errorf("allowed_signers %s contains a cert-authority entry; certified keys cannot be enumerated — refusing the identity-only rebind (reconcile allowed_signers out of band)", path)
 		}
-		got, err := keyBlobFingerprint(e.keyType, e.keyData)
+		got, err := keyBlobFingerprint(e.KeyType, e.KeyData)
 		if err != nil {
 			return false, fmt.Errorf("fingerprint existing allowed_signers entry: %w", err)
 		}

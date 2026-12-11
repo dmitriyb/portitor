@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dmitriyb/portitor/internal/gate"
 )
 
 const dockerTierPAT = "ghp_docker_tier_dummy_token"
@@ -121,6 +123,14 @@ func TestDockerTierDeploy(t *testing.T) {
 	}
 	if out := lsRemote(); !strings.HasPrefix(out, head) {
 		t.Fatalf("ls-remote = %q, want the pushed %s", out, head)
+	}
+
+	// The landing-merge rule recomputes merges with git merge-tree --write-tree
+	// (git >= 2.38), so the image's git must have it.
+	mt := strings.TrimSpace(runDocker(t, "exec", "-u", "git", gi.name,
+		"git", "-C", "/srv/git/"+repo+".git", "merge-tree", "--write-tree", head, head))
+	if !gate.ValidSHA(mt) {
+		t.Fatalf("git merge-tree --write-tree in the image printed %q, want a tree id", mt)
 	}
 
 	// A second deploy with a changed config replaces the gate, keeps its host

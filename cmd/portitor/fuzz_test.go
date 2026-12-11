@@ -95,35 +95,3 @@ func FuzzShellSplit(f *testing.F) {
 		_, _, _ = classify(s)
 	})
 }
-
-// FuzzSignerLineKeyBlob (§5.6): a keytype-shaped principal or comment never
-// shifts the extracted key blob; parseSignerLine never panics and, when it
-// reports an entry, the keydata is a real field of the line.
-func FuzzSignerLineKeyBlob(f *testing.F) {
-	f.Add(`role namespaces="git" ssh-ed25519 KEYDATA`)
-	f.Add(`sk-agent namespaces="git" ssh-ed25519 REALKEY comment`)
-	f.Add(`ssh-bot cert-authority ecdsa-sha2-nistp256 BLOB`)
-	f.Add("# comment ssh-ed25519 X")
-	f.Add("")
-	f.Fuzz(func(t *testing.T, line string) {
-		e, ok := parseSignerLine(line)
-		if !ok {
-			return
-		}
-		fields := strings.Fields(line)
-		// The extracted (keytype, keydata) must be an adjacent field pair at
-		// index >= 1 (field[0] is the principal — a keytype-shaped principal
-		// must never be read as the keytype). A byte-identical principal and
-		// keytype is legitimate, so we search from index 1, not "first match".
-		found := false
-		for i := 1; i+1 < len(fields); i++ {
-			if fields[i] == e.keyType && fields[i+1] == e.keyData {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Fatalf("extracted pair (%q,%q) is not an adjacent field pair past the principal in %q", e.keyType, e.keyData, line)
-		}
-	})
-}

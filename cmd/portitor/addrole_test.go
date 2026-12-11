@@ -459,3 +459,146 @@ func TestAddRole_OverwriteToMergerUntrusted(t *testing.T) {
 		t.Fatalf("roles[fp] = %q, want merger", s.Roles[goodFP])
 	}
 }
+
+// seedLandingRepo writes a repos.d config with identity_only_roles ["merger"] and
+// the given landing_queue JSON object (empty string: no block). It returns the
+// config path, the allowed_signers path, and the merge_signers path (which is
+// NOT created, so "not created" is observable).
+func seedLandingRepo(t *testing.T, roles, landing string) (cfgPath, signersPath, mergePath string) {
+	t.Helper()
+	reposDir := t.TempDir()
+	t.Setenv("PORTITOR_REPOS_DIR", reposDir)
+	signersPath = filepath.Join(reposDir, "allowed_signers")
+	mergePath = filepath.Join(reposDir, "merge_signers")
+	// A real, unrelated signing key: the identity-only guard fingerprints every
+	// existing allowed_signers entry, so a placeholder blob would be fatal.
+	otherPub, _ := genKey(t, t.TempDir(), "existing")
+	otherBytes, _ := os.ReadFile(otherPub)
+	of := strings.Fields(string(otherBytes))
+	if err := os.WriteFile(signersPath, []byte("implementer namespaces=\"git\" "+of[0]+" "+of[1]+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lq := ""
+	if landing != "" {
+		lq = `,"landing_queue":` + strings.ReplaceAll(landing, "MERGE_PATH", mergePath)
+	}
+	cfgPath = filepath.Join(reposDir, "myrepo.json")
+	body := `{"format_version":1,"default_branch":"main","allowed_signers":"` + signersPath +
+		`","identity_only_roles":["merger"],"merge_gate":{"review":"none"},"roles":` + roles + lq + `}`
+	if err := os.WriteFile(cfgPath, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return cfgPath, signersPath, mergePath
+}
+
+const mechanicalMergeBlock = `{"mechanical_merge":true,"merge_signers":"MERGE_PATH"}`
+
+// 18a. landing key with mechanical_merge on: the line goes to merge_signers,
+// allowed_signers is untouched, the role binding is written, re-run is a no-op.
+func TestAddRole_LandingKeyToMergeSigners(t *testing.T) {
+	pub, fp := genKey(t, t.TempDir(), "merger")
+	cfg, signers, merge := seedLandingRepo(t, "{}", mechanicalMergeBlock)
+	beforeSig, _ := os.ReadFile(signers)
+
+	if rc := addRole([]string{"--repo", "myrepo", "--role", "merger", "--fingerprint", fp, "--pub", pub}); rc != 0 {
+		t.Fatalf("rc = %d, want 0", rc)
+	}
+	pubBytes, _ := os.ReadFile(pub)
+	f := strings.Fields(string(pubBytes))
+	want := "merger namespaces=\"git\" " + f[0] + " " + f[1] + "\n"
+	got, err := os.ReadFile(merge)
+	if err != nil {
+		t.Fatalf("merge_signers not created: %v", err)
+	}
+	if string(got) != want {
+		t.Fatalf("merge_signers = %q, want %q", got, want)
+	}
+	afterSig, _ := os.ReadFile(signers)
+	if string(beforeSig) != string(afterSig) {
+		t.Fatal("allowed_signers must be byte-for-byte unchanged")
+	}
+	if s := readCfg(t, cfg); s.Roles[fp] != "merger" {
+		t.Fatalf("roles[fp] = %q, want merger", s.Roles[fp])
+	}
+
+	if rc := addRole([]string{"--repo", "myrepo", "--role", "merger", "--fingerprint", fp, "--pub", pub}); rc != 0 {
+		t.Fatalf("re-run rc = %d, want 0", rc)
+	}
+	again, _ := os.ReadFile(merge)
+	if string(again) != want {
+		t.Fatalf("re-run changed merge_signers: %q", again)
+	}
+}
+
+// 18b. with the landing_queue block absent, or mechanical_merge false, an
+// identity-only --pub is still refused (scenario 11): nothing is created or written.
+func TestAddRole_LandingKeyRefusedWithoutMechanicalMerge(t *testing.T) {
+	for name, block := range map[string]string{
+		"block absent":           "",
+		"mechanical_merge false": `{"mechanical_merge":false,"merge_signers":"MERGE_PATH"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			pub, fp := genKey(t, t.TempDir(), "merger")
+			cfg, signers, merge := seedLandingRepo(t, "{}", block)
+			beforeCfg, _ := os.ReadFile(cfg)
+			beforeSig, _ := os.ReadFile(signers)
+
+			if rc := addRole([]string{"--repo", "myrepo", "--role", "merger", "--fingerprint", fp, "--pub", pub}); rc != 1 {
+				t.Fatalf("rc = %d, want 1", rc)
+			}
+			if _, err := os.Stat(merge); !os.IsNotExist(err) {
+				t.Fatalf("merge_signers must not be created (stat err = %v)", err)
+			}
+			afterCfg, _ := os.ReadFile(cfg)
+			afterSig, _ := os.ReadFile(signers)
+			if string(beforeCfg) != string(afterCfg) {
+				t.Fatal("config must be unchanged")
+			}
+			if string(beforeSig) != string(afterSig) {
+				t.Fatal("allowed_signers must be unchanged")
+			}
+		})
+	}
+}
+
+// 19. a fingerprint already in merge_signers (bound to merger) is refused a
+// signing role, with or without --pub; config and both signer files unchanged.
+func TestAddRole_LandingKeyRebindToSigningRefused(t *testing.T) {
+	pub, fp := genKey(t, t.TempDir(), "merger")
+	cfg, signers, merge := seedLandingRepo(t, "{}", mechanicalMergeBlock)
+	pubBytes, _ := os.ReadFile(pub)
+	f := strings.Fields(string(pubBytes))
+	if err := os.WriteFile(merge, []byte("merger namespaces=\"git\" "+f[0]+" "+f[1]+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Bind the key to merger through add-role so the seed is a valid state.
+	if rc := addRole([]string{"--repo", "myrepo", "--role", "merger", "--fingerprint", fp}); rc != 0 {
+		t.Fatalf("seed binding rc = %d, want 0", rc)
+	}
+	beforeCfg, _ := os.ReadFile(cfg)
+	beforeSig, _ := os.ReadFile(signers)
+	beforeMerge, _ := os.ReadFile(merge)
+
+	for name, args := range map[string][]string{
+		"without --pub": {"--repo", "myrepo", "--role", "implementer", "--fingerprint", fp},
+		"with --pub":    {"--repo", "myrepo", "--role", "implementer", "--fingerprint", fp, "--pub", pub},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if rc := addRole(args); rc != 1 {
+				t.Fatalf("rc = %d, want 1", rc)
+			}
+			afterCfg, _ := os.ReadFile(cfg)
+			afterSig, _ := os.ReadFile(signers)
+			afterMerge, _ := os.ReadFile(merge)
+			if string(beforeCfg) != string(afterCfg) {
+				t.Fatal("config bytes changed")
+			}
+			if string(beforeSig) != string(afterSig) {
+				t.Fatal("allowed_signers changed")
+			}
+			if string(beforeMerge) != string(afterMerge) {
+				t.Fatal("merge_signers changed")
+			}
+		})
+	}
+}

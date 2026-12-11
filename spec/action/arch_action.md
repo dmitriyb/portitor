@@ -49,9 +49,9 @@ the push.
 
 ## The `pr` action API
 
-`portitor pr <action> --pr N` (bodies read from stdin so multi-line markdown survives transport).
+`portitor pr <action> --repo R --pr N` (bodies read from stdin so multi-line markdown survives transport).
 
-**The action verbs are a closed mechanism set** — `fetch | comment | review | reply | resolve | describe | checks | rerun | logs | merge | close` —
+**The action verbs are a closed mechanism set** — `fetch | comment | review | reply | resolve | describe | checks | rerun | logs | register | merge | close` —
 but **who may perform each is per-repo config, default-deny**: `action_roles` maps each verb to
 the roles allowed to invoke it, and a verb not listed (or listed with no roles, or an absent
 `action_roles` altogether) is refused for everyone. Every action is privileged, so the default is
@@ -70,6 +70,7 @@ opaque strings, consistent with the rest of the system; `validate-config` reject
   "checks":   ["implementer", "fixer", "reviewer", "merger", "owner"],
   "logs":     ["implementer", "fixer", "reviewer", "merger", "owner"],
   "rerun":    ["merger", "owner"],
+  "register": ["merger"],
   "merge":    ["merger", "owner"],
   "close":    ["merger", "owner"]
 }
@@ -225,6 +226,9 @@ and Commit statuses (read).
   final two argv elements. Exit 0 = met; nonzero = unmet, named in the refusal; failure to RUN
   is an operational error (fail-closed). This is the seam for repo-policy predicates (e.g. a
   beads-state check) without portitor learning any domain word.
+- **landing queue head** — only when the config carries `landing_queue` (see *The landing queue*
+  below): the PR is the queue's head, with a live lease. The refusal names the head and the
+  caller's position. Without the block, the precondition does not exist.
 Separation of duties is **not** a portitor-enforced precondition — the hardcoded rule ("the
 requesting key must not have signed any commit the PR introduces", formerly guarding both
 `review --event approve` and `merge`) is removed. Reviewer-≠-author integrity lives in the source
@@ -248,6 +252,36 @@ GitHub-signed commit and collapses the branch's commits, while `merge`/`rebase` 
 method; GitHub's refusal (e.g. `--merge` with merge commits disabled) is forwarded verbatim. See
 2026-08-05-configurable-merge-method.
 
+## The landing queue (`register`)
+
+With the `landing_queue` block present, portitor orders the merges it performs. A landing
+identity registers its PR when its merge step starts; the first registered is the head; only the
+head may merge (the precondition above). The head merges the current default into its branch
+(the one commit the gate lets a landing identity sign, see spec/gate/arch_pre_receive.md,
+*landing-merge-not-mechanical*), waits for CI on that result, and merges. So every landing is
+tested on the default it lands on, and nobody merges the default into a branch that is not about
+to land.
+
+- `portitor pr register --repo R --pr N` reads the PR from GitHub (`state`, `headRefName`,
+  `headRefOid`) and refuses one that is not open. An absent PR is appended; a present one has its
+  lease refreshed without moving. It prints one JSON object,
+  `{"pr":N,"position":P,"head":H,"length":L,"lease_seconds":S}`: position 0 is the head, `head`
+  is the head's PR number (0 for an empty queue), `length` counts the live entries. The box polls
+  it; portitor has no channel to a box.
+- `--leave` removes the PR at once and prints the same object with `position: -1`. A red CI or a
+  conflict hands the PR to a fixer this way, freeing the head without waiting for the lease.
+- A lease is `landing_queue.lease_seconds` (default 120). Each poll refreshes it, so a box that
+  dies at the head blocks the queue for one lease at most.
+
+**State is durable and re-derived.** The queue is one file per repository inside the bare mirror,
+owned by the gate module (spec/gate/arch_landing_queue.md): every `register` and `merge` first drops
+the lapsed entries and those ahead of the caller that GitHub reports merged or closed, and a
+successful `merge` removes its entry. Nothing is carried in a process: the file and GitHub are the
+whole state.
+
+The order is held at the trust boundary: `merge` refuses any PR that is not the head, whatever a
+box does.
+
 ## Audit trail
 
 Every L1 gate decision (accept/reject/operational error, malformed hook stdin included), every
@@ -266,7 +300,11 @@ audit-disk problem cannot block landing work (the trade-off is deliberate and vi
 Merge/close are the most dangerous capabilities, so the recommended policy gives them to a
 **dedicated landing identity**: a separate SSH key whose fingerprint maps to a landing-only role
 (conventionally `merger`) in `Config.Roles`, granted `merge`/`close` in `action_roles`. That role
-**never commits** — the key exists only to authorize landing over the action channel. It is
+**never authors a commit** — the key exists to authorize landing over the action channel. The one
+exception is opt-in: with `landing_queue.mechanical_merge`, the landing key, listed in
+`merge_signers` (never `allowed_signers`), may sign a merge of the current default into the queue
+head's branch, and the gate accepts it only when it reproduces that merge exactly (see
+spec/gate/arch_pre_receive.md, *landing-merge-not-mechanical*). It is
 **optional**: with no such key provisioned (or no role granted `merge` in `action_roles`),
 merge/close are simply unavailable through portitor (a human lands out-of-band).
 

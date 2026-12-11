@@ -15,7 +15,9 @@ import (
 
 	"github.com/dmitriyb/portitor/internal/action"
 	"github.com/dmitriyb/portitor/internal/gate"
+	"github.com/dmitriyb/portitor/internal/queue"
 	"github.com/dmitriyb/portitor/internal/rules"
+	"github.com/dmitriyb/portitor/internal/signers"
 )
 
 // ServeRefreshTimeoutDefault is the serve_refresh_timeout bound applied when
@@ -152,7 +154,8 @@ func ValidName(repo string) bool {
 }
 
 // Load reads the config named by PORTITOR_CONFIG, applying the operational env
-// overrides. The gate-integrity fields (default_branch, allowed_signers) have NO env
+// overrides. The gate-integrity fields (default_branch, allowed_signers,
+// landing_queue.merge_signers) have NO env
 // override — they come solely from the file so a stray env var can't weaken the gate.
 //
 // An unset PORTITOR_CONFIG is an error: the hook shims bake it at provisioning,
@@ -258,6 +261,7 @@ var topLevelKeys = map[string]bool{
 	"merge_gate":                      true,
 	"checks":                          true,
 	"serve_refresh_timeout":           true,
+	"landing_queue":                   true,
 }
 
 // dataMapKeys names the top-level keys whose object values are DATA maps
@@ -450,7 +454,42 @@ func Validate(s Settings) []string {
 			problems = append(problems, fmt.Sprintf("serve_refresh_timeout %q must be positive", s.ServeRefreshTimeout))
 		}
 	}
+	problems = append(problems, landingQueueProblems(s)...)
 	_, ruleProblems := rules.Compile(s.Content)
 	problems = append(problems, ruleProblems...)
+	return problems
+}
+
+// landingQueueProblems validates the landing_queue block: a present lease is
+// positive, and with mechanical_merge every merge_signers key belongs to an
+// identity-only role, so the two signer files never overlap.
+func landingQueueProblems(s Settings) []string {
+	lq := s.LandingQueue
+	if lq == nil {
+		return nil
+	}
+	var problems []string
+	if lq.LeaseSeconds != nil && (*lq.LeaseSeconds <= 0 || int64(*lq.LeaseSeconds) > queue.MaxLeaseSeconds) {
+		problems = append(problems, fmt.Sprintf("landing_queue.lease_seconds must be positive and at most %d, got %d", queue.MaxLeaseSeconds, *lq.LeaseSeconds))
+	}
+	if !lq.MechanicalMerge {
+		return problems
+	}
+	if lq.MergeSigners == "" {
+		return append(problems, "landing_queue.merge_signers is empty (required when mechanical_merge is true)")
+	}
+	fps, err := signers.FileFingerprints(lq.MergeSigners)
+	if err != nil {
+		return append(problems, fmt.Sprintf("landing_queue.merge_signers not readable (%s): %v", lq.MergeSigners, err))
+	}
+	for _, fp := range fps {
+		role, ok := s.Roles[fp]
+		switch {
+		case !ok:
+			problems = append(problems, fmt.Sprintf("landing_queue.merge_signers key %s is bound to no role in roles", fp))
+		case !s.IdentityOnly(role):
+			problems = append(problems, fmt.Sprintf("landing_queue.merge_signers key %s belongs to role %q, which is not in identity_only_roles (a signing role's key must never be a landing key)", fp, role))
+		}
+	}
 	return problems
 }

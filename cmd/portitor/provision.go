@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/dmitriyb/portitor/internal/flock"
 	"github.com/dmitriyb/portitor/internal/git"
 )
 
@@ -78,5 +79,5 @@ func acquireProvisionLock(bare string) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(bare), 0o755); err != nil {
 		return nil, fmt.Errorf("create %s: %w", filepath.Dir(bare), err)
 	}
-	return acquireFlockTimeout(provisionLockPath(bare), provisionLockTimeout)
+	return flock.AcquireTimeout(provisionLockPath(bare), provisionLockTimeout)
 }

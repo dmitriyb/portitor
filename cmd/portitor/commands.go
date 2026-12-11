@@ -313,16 +313,16 @@ func newGitCredentialCmd() *cobra.Command {
 func newPrCmd(actorFingerprint func() string) *cobra.Command {
 	var prNum int
 	var event, repo, thread string
-	var inline, gateThreads bool
+	var inline, gateThreads, leave bool
 	cmd := &cobra.Command{
-		Use:     "pr <fetch|comment|review|reply|resolve|describe|checks|rerun|logs|merge|close>",
+		Use:     "pr <fetch|comment|review|reply|resolve|describe|checks|rerun|logs|register|merge|close>",
 		Short:   "Run one role-validated GitHub action",
 		GroupID: cli.GroupAction,
 		Args:    cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return exitErr(prRun(actorFingerprint(), args, prOptions{
 				PR: prNum, Event: event, Repo: repo, Thread: thread,
-				Inline: inline, GateThreads: gateThreads,
+				Inline: inline, GateThreads: gateThreads, Leave: leave,
 			}, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr()))
 		},
 	}
@@ -332,6 +332,7 @@ func newPrCmd(actorFingerprint func() string) *cobra.Command {
 	cmd.Flags().StringVar(&thread, "thread", "", "review thread id (reply, resolve)")
 	cmd.Flags().BoolVar(&inline, "inline", false, "review: read {body, comments:[{path,line,body}]} JSON from stdin and raise inline threads")
 	cmd.Flags().BoolVar(&gateThreads, "gate-threads", false, "resolve: resolve every unresolved thread the gate's own reviews created on this PR")
+	cmd.Flags().BoolVar(&leave, "leave", false, "register: remove the PR from the landing queue at once")
 	return cmd
 }
 

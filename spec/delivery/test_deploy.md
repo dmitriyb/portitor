@@ -44,6 +44,8 @@ a dummy PAT, and a repo config without `upstream_slug`, so nothing reaches GitHu
 - Inside: the token file is `git`-owned, `0400`, and byte-equal to the dummy PAT.
 - With ephemeral role keys: a signed push to a feature branch passes `pre-receive`; a fetch
   (`git ls-remote`) through the forced command sees it, before and after a re-deploy.
+- Inside: `git merge-tree --write-tree` (git ≥ 2.38, needed by the landing-merge rule) prints a
+  tree id on the pushed commit in the mirror.
 - A second deploy with a changed config replaces the gate and keeps the host key.
 - Boot rejection: a container created from the deployed image without the credential file,
   and one given a repo config that does not validate, each exit non-zero with the entrypoint's

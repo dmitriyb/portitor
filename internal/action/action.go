@@ -639,6 +639,46 @@ func (g GH) FetchMergeState(pr int) (MergeState, error) {
 	return st, nil
 }
 
+// PRState is a PR's lifecycle state and head, as the landing queue reads it.
+type PRState struct {
+	State       string `json:"state"` // OPEN | CLOSED | MERGED
+	HeadRefName string `json:"headRefName"`
+	HeadSHA     string `json:"headRefOid"`
+}
+
+// FetchPRState reads a PR's state and head in one query.
+func (g GH) FetchPRState(pr int) (PRState, error) {
+	out, err := g.run("pr", "view", strconv.Itoa(pr), "--json", "state,headRefName,headRefOid")
+	if err != nil {
+		return PRState{}, err
+	}
+	var st PRState
+	if err := json.Unmarshal([]byte(out), &st); err != nil {
+		return PRState{}, fmt.Errorf("parse pr state: %w", err)
+	}
+	if st.State == "" {
+		return PRState{}, fmt.Errorf("pr state: empty state in %q", strings.TrimSpace(out))
+	}
+	return st, nil
+}
+
+// UnmetLandingPrecondition returns the landing-queue merge precondition's
+// refusal, or "" when the PR is the head with a live lease. position is the
+// PR's place among the live entries (-1 when absent), head the head's PR (0
+// for an empty queue).
+func UnmetLandingPrecondition(pr, position, head int) string {
+	switch {
+	case position == 0:
+		return ""
+	case head == 0:
+		return fmt.Sprintf("PR #%d is not registered in the landing queue, which is empty (register it first)", pr)
+	case position < 0:
+		return fmt.Sprintf("PR #%d is not registered in the landing queue (or its lease lapsed); the head is PR #%d", pr, head)
+	default:
+		return fmt.Sprintf("PR #%d is at position %d of the landing queue; the head is PR #%d", pr, position, head)
+	}
+}
+
 // ReviewGateInput bundles the merge_gate.review precondition's already-
 // resolved evidence: the effective source (see MergeGateConfig.ReviewSource).
 // "github" is checked against the re-derived MergeState.ReviewDecision;

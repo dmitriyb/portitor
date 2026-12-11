@@ -44,6 +44,11 @@ seeded `<name>.json` + `allowed_signers`. Each scenario runs `add-role`, then re
 17. **overwrite onto identity-only role with a trusted key is refused** — a fingerprint already present
     in `allowed_signers` (bound to a signing role) is re-bound with `--role merger` → exit 1; the config
     (`roles`) and `allowed_signers` are both left unchanged.
+18. **landing key with `mechanical_merge` on** — `--role merger --pub merger.pub` with
+    `landing_queue.mechanical_merge` true → the line is appended to `merge_signers`; `allowed_signers`
+    is byte-for-byte unchanged; exit 0. With the block absent, scenario 11 still holds.
+19. **landing key rebound to a signing role is refused** — a fingerprint present in `merge_signers`
+    re-bound with `--role implementer` → exit 1; config and both signer files unchanged.
 
 ## Durability & validation
 

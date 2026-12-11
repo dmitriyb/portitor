@@ -639,3 +639,62 @@ func TestUnmetMergePreconditionsCleanAndChecks(t *testing.T) {
 		t.Fatalf("a duplicate failing entry for a required check must be unmet, got unmet=%v err=%v", unmet, err)
 	}
 }
+
+func TestKnownVerbRegister(t *testing.T) {
+	if !KnownVerb("register") {
+		t.Fatal("register must be a known verb")
+	}
+}
+
+func TestUnmetLandingPrecondition(t *testing.T) {
+	if got := UnmetLandingPrecondition(7, 0, 7); got != "" {
+		t.Fatalf("position 0 refused: %q", got)
+	}
+	got := UnmetLandingPrecondition(9, 2, 7)
+	for _, want := range []string{"#9", "position 2", "#7"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("position 2 message %q missing %q", got, want)
+		}
+	}
+	got = UnmetLandingPrecondition(9, -1, 7)
+	if got == "" || !strings.Contains(got, "#7") || !strings.Contains(got, "#9") {
+		t.Fatalf("absent-from-nonempty message %q must name the head", got)
+	}
+	got = UnmetLandingPrecondition(9, -1, 0)
+	if got == "" || !strings.Contains(got, "empty") {
+		t.Fatalf("empty-queue message %q must say the queue is empty", got)
+	}
+}
+
+func TestFetchPRState(t *testing.T) {
+	run, last := stub(`{"state":"OPEN","headRefName":"feat/x","headRefOid":"abc123"}`, nil)
+	st, err := (GH{Repo: "o/r", Run: run}).FetchPRState(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "pr view 7 --json state,headRefName,headRefOid -R o/r"; strings.Join(*last, " ") != want {
+		t.Fatalf("argv = %q, want %q", strings.Join(*last, " "), want)
+	}
+	if st.State != "OPEN" || st.HeadRefName != "feat/x" || st.HeadSHA != "abc123" {
+		t.Fatalf("state = %+v", st)
+	}
+
+	run, _ = stub(`{"state":"","headRefName":"feat/x","headRefOid":"abc123"}`, nil)
+	if _, err := (GH{Repo: "o/r", Run: run}).FetchPRState(7); err == nil {
+		t.Fatal("an empty state must be an error")
+	}
+	run, _ = stub(`{}`, nil)
+	if _, err := (GH{Repo: "o/r", Run: run}).FetchPRState(7); err == nil {
+		t.Fatal("a missing state must be an error")
+	}
+	run, _ = stub(`not json`, nil)
+	if _, err := (GH{Repo: "o/r", Run: run}).FetchPRState(7); err == nil {
+		t.Fatal("unparseable output must be an error")
+	}
+
+	boom := fmt.Errorf("gh exploded")
+	run, _ = stub("", boom)
+	if _, err := (GH{Repo: "o/r", Run: run}).FetchPRState(7); err == nil || !strings.Contains(err.Error(), "gh exploded") {
+		t.Fatalf("runner error not returned: %v", err)
+	}
+}
