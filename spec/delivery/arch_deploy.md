@@ -46,7 +46,7 @@ are the bytes staged. The build is skipped when the tag already exists.
 The fixed part, which portitor owns:
 
 - **Runtime:** bash (also `/bin/sh`), `/usr/bin/env` (for `#!/usr/bin/env` scripts), coreutils,
-  gawk, openssh, git, gh, tini, util-linux (`setpriv`), cacert, with
+  gawk, openssh, git (2.38 or later: the landing-merge rule runs `merge-tree --write-tree`), gh, tini, util-linux (`setpriv`), cacert, with
   `/etc/ssl/certs/ca-certificates.crt` linking the bundle so TLS clients need no env var.
 - **Identity:** `/etc/passwd`, `/etc/group`, `/etc/shadow` with `root`, `git` (uid and gid
   1000, home `/home/git`, shadow `*` so key login works) and the locked `sshd` privsep user.

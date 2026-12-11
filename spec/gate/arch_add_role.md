@@ -72,13 +72,17 @@ signing roles (the only rule consistent with free-form/split role names — `imp
 
 > **Operator note — keep the three config surfaces aligned.** A landing identity works when the
 > same role name appears in: `roles` (fingerprint → role), `action_roles` (granting it
-> `merge`/`close`), and `identity_only_roles` (denying it commit-signing trust). A name listed in
+> `merge`/`close`), and `identity_only_roles` (denying it commit-signing trust). With
+> `landing_queue.mechanical_merge` it also needs `action_roles.register` and its key in
+> `merge_signers` (written by `add-role --pub`, below). A name listed in
 > `action_roles.merge` but missing from `identity_only_roles` is a landing role whose key `add-role
 > --pub` would happily trust for signing — the collapse this classification exists to prevent. An
 > absent `identity_only_roles` means every role is a signing role.
 
-Identity-only roles authorize landing over the action channel and **must never be able to sign
-commits** — the dedicated landing key exists only to merge/close (see `spec/action`). Signing
+Identity-only roles authorize landing over the action channel and **must never gain
+commit-signing trust** in `allowed_signers` — the dedicated landing key exists to merge/close (see
+`spec/action`). Its one signature the gate accepts, under `landing_queue.mechanical_merge`, comes
+from the separate `merge_signers` file and only on a merge the gate reproduces. Signing
 roles (everything not listed) sign commits and therefore must appear in `allowed_signers` or the
 gate rejects their commits as untrusted (`%G? == U`).
 
@@ -109,9 +113,22 @@ Behavior when `--pub` is given:
   `0644` (its content is public keys), including any missing parent directory; the append then proceeds
   through the same temp-then-rename discipline. A missing file is therefore normal, not an error.
 
-- **identity-only role** (e.g. `merger`) → a **loud error**. Adding such a key to `allowed_signers`
-  would grant a landing-only credential the power to sign commits, collapsing the role isolation the
-  system depends on. The operator must not pass `--pub` for these roles.
+- **identity-only role** (e.g. `merger`) → a **loud error** unless the config's
+  `landing_queue.mechanical_merge` is true. Adding such a key to `allowed_signers` would grant a
+  landing-only credential the power to sign commits, collapsing the role isolation the system
+  depends on.
+
+  With `mechanical_merge` true, the key goes to `landing_queue.merge_signers` instead, by the same
+  steps as a signing role's: the fingerprint is checked against `--fingerprint`, the line
+  `<role> namespaces="git" <keytype> <keydata>` is appended if no live entry carries the blob, and
+  the write is atomic (the file is created at `0644` if absent). `allowed_signers` stays untouched.
+  The gate then accepts that key's signature on exactly one kind of commit, a merge it reproduces
+  (`arch_pre_receive.md`, *landing-merge-not-mechanical*). The `merge_signers` file takes its own
+  `flock`, acquired after the `allowed_signers` lock.
+
+- **rebinding a landing key to a signing role** → a **loud error**: a fingerprint present in
+  `merge_signers` is refused a signing role (with or without `--pub`), the mirror of the
+  identity-only rebind guard below — the two signer files never overlap.
 
 When `--pub` is **omitted**, `allowed_signers` is left untouched (the operator manages it out of band,
 e.g. by hand in the config dir). Note the fingerprint→role binding alone suffices for role *attribution*;

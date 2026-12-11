@@ -97,9 +97,35 @@ this file. It is a **mechanism** knob (bounds a network wait), not gate policy, 
 per-repo config rather than `policy.json` — a repo whose first fetch legitimately runs long (a big
 upstream) can raise it per-repo.
 
+## `landing_queue`
+
+An optional block; absent, nothing below applies and the gate and `pr merge` behave as without
+it. It configures the landing queue (spec/action/arch_action.md) and the mechanical-merge push
+rule (`arch_pre_receive.md`, *landing-merge-not-mechanical*):
+
+```jsonc
+"landing_queue": {
+  "lease_seconds": 120,            // positive integer; 120 when absent
+  "mechanical_merge": true,        // false when absent
+  "merge_signers": "/etc/portitor/merge_signers"  // allowed-signers file of landing keys
+}
+```
+
+`Validate` rejects a `lease_seconds` that is present but not positive. `merge_signers` is a
+gate-integrity field like `allowed_signers` — no env override — and when `mechanical_merge` is true
+it must be set and readable. Every key in it must map, through `roles`, to a role listed in
+`identity_only_roles`: a key bound to a signing role, a key bound to no role, and a
+`cert-authority` line (whose certified keys cannot be enumerated) are each a config error, so the
+two signer files never overlap. `Validate` enforces this where it runs — `validate-config`, the
+gate's boot, `add-role` — not in `pre-receive`; a later hand edit of `merge_signers` is caught at the
+next of those. Even then no key gains authorship: a key in both files verifies against
+`allowed_signers` first, and `merge_signers` is consulted only for a commit that failed it. Fingerprints are computed in Go from each line's key blob
+(`SHA256:` + unpadded base64 of the blob's SHA-256, the form `%GF` reports), parsing the line with
+the same grammar `add-role` uses — no `ssh-keygen` call.
+
 ## Boundaries
 
 Environment overrides remain operational-only (`PORTITOR_UPSTREAM_REMOTE`, `PORTITOR_UPSTREAM_SLUG`,
 `PORTITOR_REPOS_DIR`, `PORTITOR_REPO_ROOT`, `PORTITOR_CONFIG` as the hook-baked path); no
-gate-integrity field has an env override. The config file itself is operator trust-root material,
+gate-integrity field — `landing_queue.merge_signers` included — has an env override. The config file itself is operator trust-root material,
 read as one atomically-renamed snapshot.

@@ -30,6 +30,30 @@ rules.
    email → both violations on the same commit (the email check is verdict-independent); an empty
    list → the check never fires, unlisted emails land.
 
+6a. **merge of the default into a branch** (`introduced_test.go`) — the default gains a commit
+   signed by a key not in `allowed_signers` (GitHub's merge); a signing role merges the default
+   into its branch → zero violations (red on v0.4.0, which re-checked the default's commits as
+   `unsigned-or-untrusted-commit`); the same untrusted commit off the default is still refused.
+
+## Landing merges (`landing_test.go`)
+
+A merger key in `merge_signers` (bound to an identity-only role), a queue file whose head entry is
+the feature branch with a live lease, `mechanical_merge` on, and a semantic file declared with a
+test-authored JSON-lines check command:
+
+- **accepted**: a merger-signed merge of the current default into the head's branch with a clean
+  textual merge; the same where the record file changed on adjacent lines for two different
+  records, one of them a close by a reviewer on the default.
+- **refused, one case per condition** (`landing-merge-not-mechanical` unless noted): the tree
+  differs from the recomputed merge by one line; the first parent is not the old tip; the second
+  parent is not the current default tip; the ref is not the head's; the head's lease lapsed; a
+  merger-signed non-merge commit; two merger-signed commits in one push; one record changed
+  differently on both sides; a conflict in an undeclared file; any merger-signed commit with
+  `mechanical_merge` off (`unsigned-or-untrusted-commit`).
+- **content rules**: in a merge, a record equal to its value in the second parent is not
+  evaluated; a record matching no parent is, so a merger merge that also closes the head's own
+  record is refused by the reviewer-only close rule.
+
 ## Content rules (`role_test.go`, `content_test.go`)
 
 Two identities (implementer + reviewer keys, each in `allowed_signers`), `Roles` mapping each key

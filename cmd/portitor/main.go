@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dmitriyb/portitor/internal/action"
 	"github.com/dmitriyb/portitor/internal/audit"
@@ -26,6 +27,7 @@ import (
 	"github.com/dmitriyb/portitor/internal/config"
 	"github.com/dmitriyb/portitor/internal/gate"
 	"github.com/dmitriyb/portitor/internal/git"
+	"github.com/dmitriyb/portitor/internal/queue"
 	"github.com/dmitriyb/portitor/internal/rules"
 )
 
@@ -367,11 +369,12 @@ type prOptions struct {
 	Thread      string
 	Inline      bool
 	GateThreads bool
+	Leave       bool
 }
 
 func prRun(fp string, args []string, o prOptions, in io.Reader, out, errw io.Writer) int {
 	if len(args) < 1 {
-		fmt.Fprintln(errw, "portitor pr: action required (fetch|comment|review|reply|resolve|describe|checks|rerun|logs|merge|close)")
+		fmt.Fprintln(errw, "portitor pr: action required (fetch|comment|review|reply|resolve|describe|checks|rerun|logs|register|merge|close)")
 		return 2
 	}
 	act := args[0]
@@ -386,6 +389,10 @@ func prRun(fp string, args []string, o prOptions, in io.Reader, out, errw io.Wri
 	}
 	if prNum <= 0 {
 		fmt.Fprintln(errw, "portitor pr: --pr <number> required")
+		return 2
+	}
+	if o.Leave && act != "register" {
+		fmt.Fprintln(errw, "portitor pr: --leave applies to register only")
 		return 2
 	}
 	// Per-repo config: the role map + upstream slug come from THIS repo's config,
@@ -534,7 +541,44 @@ func prRun(fp string, args []string, o prOptions, in io.Reader, out, errw io.Wri
 			return fail(err)
 		}
 		fmt.Fprint(out, res)
+	case "register":
+		if s.LandingQueue == nil {
+			return fail(fmt.Errorf("register: repo %q has no landing_queue block", repo))
+		}
+		lease := s.LandingQueue.Lease()
+		var now time.Time
+		apply := func(q *queue.State) { now = time.Now(); q.Remove(prNum) }
+		if !o.Leave {
+			pst, err := gh.FetchPRState(prNum)
+			if err != nil {
+				return fail(err)
+			}
+			if pst.State != "OPEN" {
+				return deny(fmt.Sprintf("PR #%d is %s; only an open PR can register", prNum, pst.State))
+			}
+			apply = func(q *queue.State) { now = time.Now(); q.Register(prNum, pst.HeadRefName, now) }
+		}
+		qs, err := updateLandingQueue(gh, bareDir(repo), lease, prNum, !o.Leave, apply)
+		if err != nil {
+			return fail(err)
+		}
+		b, err := json.Marshal(qs.StatusOf(prNum, now, lease))
+		if err != nil {
+			return fail(err)
+		}
+		fmt.Fprintln(out, string(b))
 	case "merge":
+		var landingUnmet string
+		if s.LandingQueue != nil {
+			lease := s.LandingQueue.Lease()
+			var now time.Time
+			qs, err := updateLandingQueue(gh, bareDir(repo), lease, prNum, true, func(*queue.State) { now = time.Now() })
+			if err != nil {
+				return fail(err)
+			}
+			qst := qs.StatusOf(prNum, now, lease)
+			landingUnmet = action.UnmetLandingPrecondition(prNum, qst.Position, qst.Head)
+		}
 		st, err := mergeState(gh, prNum, s.RequiredChecks)
 		if err != nil {
 			return fail(err)
@@ -548,6 +592,9 @@ func prRun(fp string, args []string, o prOptions, in io.Reader, out, errw io.Wri
 		if uerr != nil {
 			return fail(uerr)
 		}
+		if landingUnmet != "" {
+			unmet = append(unmet, landingUnmet)
+		}
 		if len(unmet) > 0 {
 			return deny(fmt.Sprintf("PR #%d does not meet the merge preconditions: %s", prNum, strings.Join(unmet, "; ")))
 		}
@@ -558,6 +605,13 @@ func prRun(fp string, args []string, o prOptions, in io.Reader, out, errw io.Wri
 		// head the internal review verdict never covered.
 		if err := gh.Merge(prNum, s.MergeMethod(), st.HeadSHA); err != nil {
 			return fail(err)
+		}
+		if s.LandingQueue != nil {
+			// The PR has landed; a failed removal heals on the next queue read,
+			// which drops every PR GitHub reports merged.
+			if _, err := queue.Update(bareDir(repo), func(q *queue.State) error { q.Remove(prNum); return nil }); err != nil {
+				fmt.Fprintf(errw, "portitor pr: merged, but removing PR #%d from the landing queue failed: %v\n", prNum, err)
+			}
 		}
 	case "close":
 		if err := gh.ClosePR(prNum); err != nil {
@@ -573,6 +627,39 @@ func prRun(fp string, args []string, o prOptions, in io.Reader, out, errw io.Wri
 	}
 	auditDecision("allow", "")
 	return 0
+}
+
+// bareDir is the bare mirror of a registry repo, which holds its landing queue.
+func bareDir(repo string) string { return filepath.Join(config.ReposRoot(), repo+".git") }
+
+// updateLandingQueue re-derives the landing queue and applies fn. Before the
+// lock, it reads GitHub only for the live entries ahead of pr — the only ones
+// that decide pr's place — so a lapsed or unanswerable entry behind it never
+// blocks the call; ahead is false for --leave, which reads none. Under the lock
+// it drops the lapsed entries and the merged or closed ones it read.
+func updateLandingQueue(gh action.GH, dir string, lease time.Duration, pr int, ahead bool, fn func(*queue.State)) (queue.State, error) {
+	cur, err := queue.Read(dir)
+	if err != nil {
+		return queue.State{}, err
+	}
+	gone := map[int]bool{}
+	for _, e := range cur.Live(time.Now(), lease) {
+		if !ahead || e.PR == pr {
+			break
+		}
+		st, err := gh.FetchPRState(e.PR)
+		if err != nil {
+			return queue.State{}, fmt.Errorf("landing queue: read PR #%d: %w", e.PR, err)
+		}
+		if st.State != "OPEN" {
+			gone[e.PR] = true
+		}
+	}
+	return queue.Update(dir, func(q *queue.State) error {
+		q.Prune(time.Now(), lease, gone)
+		fn(q)
+		return nil
+	})
 }
 
 // resolveGateThreads resolves every currently-unresolved review thread on pr

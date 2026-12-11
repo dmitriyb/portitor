@@ -15,7 +15,7 @@
     {
       "type": "functional",
       "title": "Role-gated pr action API (config-driven, default-deny)",
-      "description": "`portitor pr <fetch|comment|review|reply|resolve|describe|checks|rerun|logs|merge|close> --pr N` performs one action with the upstream credential after checking the caller's role against the per-repo config: action_roles maps each verb of the closed mechanism set (fetch|comment|review|reply|resolve|describe|checks|rerun|logs|merge|close) to the roles allowed to invoke it, and an action not listed for a role is refused — default-deny, since every action is privileged. Role names are free-form opaque strings (no built-in role set); validate-config rejects unknown verbs in action_roles. Bodies (comment/review/describe text) are read from stdin so multi-line markdown survives transport. fetch returns PR review state JSON (the read-side that feeds review/fix bundles)."
+      "description": "`portitor pr <fetch|comment|review|reply|resolve|describe|checks|rerun|logs|register|merge|close> --pr N` performs one action with the upstream credential after checking the caller's role against the per-repo config: action_roles maps each verb of the closed mechanism set (fetch|comment|review|reply|resolve|describe|checks|rerun|logs|register|merge|close) to the roles allowed to invoke it, and an action not listed for a role is refused — default-deny, since every action is privileged. Role names are free-form opaque strings (no built-in role set); validate-config rejects unknown verbs in action_roles. Bodies (comment/review/describe text) are read from stdin so multi-line markdown survives transport. fetch returns PR review state JSON (the read-side that feeds review/fix bundles)."
     },
     {
       "type": "functional",
@@ -25,7 +25,12 @@
     {
       "type": "functional",
       "title": "Merge preconditions are re-derived from authoritative state",
-      "description": "Before merging, portitor re-derives every precondition — one gh query for the merge state, plus the head's checks when required_checks is set — and the local repo, refusing with the full unmet list: the configured review source (merge_gate.review: github → reviewDecision == APPROVED; or none); mergeStateStatus == CLEAN (mandatory — covers behind-base, conflicts, and blocked); every configured required_check present and successful among the head's checks, read from Actions jobs and commit statuses because GitHub refuses the Checks API (and so statusCheckRollup) to fine-grained PATs (an empty required_checks list is advisory and reads no checks); and every merge_gate.checks git-content predicate. Separation of duties is removed — it is no longer a portitor precondition (reviewer-≠-author integrity lives in GitHub branch protection or the push-time reviewer-only content_rules). Enforcement is hybrid: the final gh pr merge --match-head-commit is the atomic gate (GitHub re-checks, closing the TOCTOU window). The landing credential is optional — with no role granted merge in action_roles, merge is unavailable via portitor."
+      "description": "Before merging, portitor re-derives every precondition — one gh query for the merge state, plus the head's checks when required_checks is set — and the local repo, refusing with the full unmet list: the configured review source (merge_gate.review: github → reviewDecision == APPROVED; or none); mergeStateStatus == CLEAN (mandatory — covers behind-base, conflicts, and blocked); every configured required_check present and successful among the head's checks, read from Actions jobs and commit statuses because GitHub refuses the Checks API (and so statusCheckRollup) to fine-grained PATs (an empty required_checks list is advisory and reads no checks); every merge_gate.checks git-content predicate; and, when the config carries landing_queue, that the PR is the landing queue's head with a live lease (the refusal names the head and the caller's position). Separation of duties is removed — it is no longer a portitor precondition (reviewer-≠-author integrity lives in GitHub branch protection or the push-time reviewer-only content_rules). Enforcement is hybrid: the final gh pr merge --match-head-commit is the atomic gate (GitHub re-checks, closing the TOCTOU window). The landing credential is optional — with no role granted merge in action_roles, merge is unavailable via portitor."
+    },
+    {
+      "type": "functional",
+      "title": "Landing queue orders the merges (register)",
+      "description": "With the landing_queue block present, `portitor pr register --repo R --pr N` (a verb of the closed set, gated by action_roles) reads the PR from GitHub, refuses one that is not open, appends an absent PR or refreshes a present one's lease without reordering, and prints {\"pr\",\"position\",\"head\",\"length\",\"lease_seconds\"} with position 0 meaning head; --leave removes the PR at once and prints position -1. The queue's state is the gate module's LandingQueue (one file inside the bare mirror). Every register and merge first drops the lapsed entries (landing_queue.lease_seconds, default 120) and those ahead of the caller GitHub reports merged or closed; --leave reads GitHub for none; a successful merge removes its entry. The file and GitHub are the whole state: nothing is carried in a process."
     },
     {
       "type": "functional",
@@ -66,7 +71,7 @@
   "components": [
     {
       "name": "ActionClient",
-      "description": "internal/action.GH: typed wrappers over gh (OpenPR, OpenPRNumber, Comment, Describe, Review, Merge, ClosePR, Fetch, FetchMergeState, Checks, FetchRunState, ExecuteRerun, FailedJobLogs) pinned to one repo slug via -R (or the REST path/GraphQL variables for gh api calls), plus the pure evaluators UnmetMergePreconditions, BuildChecksReport, and PlanRerun; a swappable Runner makes it testable with stubbed gh. The default Runner sets GH_TOKEN on the gh child from the gate's credential file when it exists (an empty file fails the call).",
+      "description": "internal/action.GH: typed wrappers over gh (OpenPR, OpenPRNumber, Comment, Describe, Review, Merge, ClosePR, Fetch, FetchMergeState, FetchPRState, Checks, FetchRunState, ExecuteRerun, FailedJobLogs) pinned to one repo slug via -R (or the REST path/GraphQL variables for gh api calls), plus the pure evaluators UnmetMergePreconditions, UnmetLandingPrecondition, BuildChecksReport, and PlanRerun; a swappable Runner makes it testable with stubbed gh. The default Runner sets GH_TOKEN on the gh child from the gate's credential file when it exists (an empty file fails the call).",
       "content": "arch_action.md",
       "implements": []
     },
@@ -78,7 +83,7 @@
     },
     {
       "name": "PrCommand",
-      "description": "`portitor pr` handler: parses the action + --pr/--event, checks action.RoleCan against the config's action_roles (default-deny), reads the body from stdin, and dispatches to ActionClient; merge re-derives the full precondition set (the configured review source, CLEAN merge state, required checks, and merge_gate.checks git-content predicates); rerun evaluates PlanRerun's refusals as audited policy denials; review submits the caller's real GitHub event (no separation-of-duties check — that hardcoded rule is removed); every decision is appended to the audit trail.",
+      "description": "`portitor pr` handler: parses the action + --pr/--event, checks action.RoleCan against the config's action_roles (default-deny), reads the body from stdin, and dispatches to ActionClient; merge re-derives the full precondition set (the configured review source, CLEAN merge state, required checks, merge_gate.checks git-content predicates, and the landing queue head when landing_queue is set) and removes the PR's queue entry once merged; register appends or refreshes, and --leave removes, the PR's queue entry; rerun evaluates PlanRerun's refusals as audited policy denials; review submits the caller's real GitHub event (no separation-of-duties check — that hardcoded rule is removed); every decision is appended to the audit trail.",
       "content": "arch_action.md",
       "implements": []
     },

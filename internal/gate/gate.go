@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/dmitriyb/portitor/internal/git"
+	"github.com/dmitriyb/portitor/internal/queue"
 	"github.com/dmitriyb/portitor/internal/rules"
 )
 
@@ -124,6 +125,10 @@ type Config struct {
 	// stale default). The deterministic start-task wrapper branches from the current
 	// default, so this is a backstop. Off by default.
 	RequireUpToDateWithDefault bool `json:"require_up_to_date_with_default"`
+	// LandingQueue is the landing_queue block: nil means no queue and no
+	// mechanical-merge rule (spec/gate/arch_pre_receive.md,
+	// landing-merge-not-mechanical).
+	LandingQueue *queue.Config `json:"landing_queue"`
 }
 
 // Violation is a single rejected condition. Rule is a stable identifier; Detail
@@ -208,7 +213,7 @@ func Check(repoDir string, updates []RefUpdate, cfg Config) ([]Violation, error)
 			}
 		}
 
-		commits, err := newCommits(repoDir, u)
+		commits, err := newCommits(repoDir, u, defRef)
 		if err != nil {
 			return nil, fmt.Errorf("list commits for %s: %w", u.Ref, err)
 		}
@@ -230,6 +235,27 @@ func Check(repoDir string, updates []RefUpdate, cfg Config) ([]Violation, error)
 					Rule:   "committer-email-not-allowed",
 					Detail: fmt.Sprintf("commit %s has committer email %q, not in allowed_committer_emails", shortSHA(c), email),
 				})
+			}
+			if status != "G" && cfg.LandingQueue != nil && cfg.LandingQueue.MechanicalMerge {
+				// A landing key is trusted for one commit only: the merge the gate
+				// reproduces. It is never in allowed_signers, so it reaches here.
+				mstatus, mfp, _, _, err := commitSig(repoDir, c, cfg.LandingQueue.MergeSigners)
+				if err != nil {
+					return nil, err
+				}
+				if mstatus == "G" {
+					lvs, err := landingMergeViolations(repoDir, u, c, len(commits), defRef, cfg.LandingQueue, comp, recCache)
+					if err != nil {
+						return nil, err
+					}
+					vs = append(vs, lvs...)
+					cvs, err := contentViolations(repoDir, u.Ref, c, cfg.Roles[mfp], comp, recCache)
+					if err != nil {
+						return nil, err
+					}
+					vs = append(vs, cvs...)
+					continue
+				}
 			}
 			if status != "G" {
 				// Surface the offending key's fingerprint when git reported one
@@ -272,12 +298,22 @@ func defaultBranch(repoDir string) (string, error) {
 }
 
 // newCommits lists the commits an update introduces that aren't already present.
-func newCommits(repoDir string, u RefUpdate) ([]string, error) {
+// An update excludes what the default already holds: those commits landed through
+// the merge gate, signed by the forge rather than an allowed signer.
+func newCommits(repoDir string, u RefUpdate, defRef string) ([]string, error) {
 	var args []string
 	if u.IsCreate() {
 		args = []string{"rev-list", u.NewSHA, "--not", "--all", "--"}
 	} else {
-		args = []string{"rev-list", u.OldSHA + ".." + u.NewSHA, "--"}
+		args = []string{"rev-list", u.OldSHA + ".." + u.NewSHA}
+		exists, err := refExists(repoDir, defRef)
+		if err != nil {
+			return nil, err
+		}
+		if exists {
+			args = append(args, "--not", defRef)
+		}
+		args = append(args, "--")
 	}
 	out, err := git.OutputHermetic(repoDir, args...)
 	if err != nil {

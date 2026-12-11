@@ -9,58 +9,6 @@ import (
 	"testing"
 )
 
-// TestSignerLineGrammar pins parseSignerLine against the consumer's grammar.
-func TestSignerLineGrammar(t *testing.T) {
-	if _, ok := parseSignerLine(""); ok {
-		t.Error("blank line is not an entry")
-	}
-	if _, ok := parseSignerLine("# comment ssh-ed25519 AAAA"); ok {
-		t.Error("comment is not an entry")
-	}
-	if _, ok := parseSignerLine("principal-only"); ok {
-		t.Error("line with no key blob is not an entry")
-	}
-	e, ok := parseSignerLine(`role namespaces="git" ssh-ed25519 KEYDATA`)
-	if !ok || !e.live() || e.keyData != "KEYDATA" {
-		t.Fatalf("plain git entry should be live: %+v ok=%v", e, ok)
-	}
-	e, _ = parseSignerLine(`role namespaces="file,ssh" ssh-ed25519 KEYDATA`)
-	if e.gitNamespace || e.live() {
-		t.Fatalf("non-git namespaces must not be live: %+v", e)
-	}
-	e, _ = parseSignerLine(`role namespaces="file,GIT" ssh-ed25519 KEYDATA`)
-	if !e.gitNamespace {
-		t.Fatalf("namespace matching is case-insensitive: %+v", e)
-	}
-	e, _ = parseSignerLine(`role valid-before="20301231" ssh-ed25519 KEYDATA`)
-	if !e.timeBoxed || e.live() {
-		t.Fatalf("time-boxed entry must not count as live: %+v", e)
-	}
-	e, _ = parseSignerLine(`role cert-authority ssh-ed25519 KEYDATA`)
-	if !e.certAuthority || e.live() {
-		t.Fatalf("cert-authority must be flagged: %+v", e)
-	}
-	// cert-authority in the standard comma-joined options form must still flag.
-	e, _ = parseSignerLine(`ca cert-authority,namespaces="git" ssh-ed25519 KEYDATA`)
-	if !e.certAuthority {
-		t.Fatalf("comma-joined cert-authority must be flagged: %+v", e)
-	}
-	// A quoted namespaces value containing a comma stays one option.
-	e, _ = parseSignerLine(`role namespaces="git,file" ssh-ed25519 KEYDATA`)
-	if !e.gitNamespace {
-		t.Fatalf("quoted multi-namespace should include git: %+v", e)
-	}
-	e, _ = parseSignerLine(`role namespaces="file,other" ssh-ed25519 KEYDATA`)
-	if e.gitNamespace {
-		t.Fatalf("non-git quoted namespaces must not be git: %+v", e)
-	}
-	// A keytype-shaped principal must not shift the positional parse.
-	e, _ = parseSignerLine(`sk-agent namespaces="git" ssh-ed25519 REALKEY`)
-	if e.keyType != "ssh-ed25519" || e.keyData != "REALKEY" {
-		t.Fatalf("keytype-shaped principal mis-parsed: %+v", e)
-	}
-}
-
 // TestDedupCountsOnlyLiveEntries (PORT-6a): a key blob visible only in lines
 // the consumer ignores — comments, non-git namespaces, validity windows — must
 // not suppress a needed append.

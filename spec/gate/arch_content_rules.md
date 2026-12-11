@@ -193,7 +193,15 @@ Equal blobs (or both absent) → nothing to evaluate. A non-blob object at the c
 tree — i.e. the name committed as a directory — or a gitlink/submodule) is an operational error
 rejecting the push. For merge commits the file is evaluated only if its blob differs from
 **every** parent (else its content came from an already-authorized parent), with the delta
-computed against the first parent. Attribution is **per commit**: each commit's signer must
+computed against the first parent. The same rule holds per record: in a merge, a change unit is
+not evaluated when its record equals that record's value in **some** parent (a removal: when the
+record is absent in some parent) — that record, too, came from an already-authorized parent. Every
+parent is already accepted or checked in the same push, the assumption the blob-level rule already
+makes. A record matching no parent is evaluated against the first parent as before. To decide this, every
+parent's copy of the file is read through the check command, so a parent copy the command rejects
+is a `semantic-check-failed` violation on that parent's side. So a merge of
+the default brings in records other reviewers closed there without the merging role being denied
+for transitions it did not make, while a transition the merge itself makes is still decided. Attribution is **per commit**: each commit's signer must
 authorize the transitions that commit introduces.
 
 **Record extraction (the check-command contract).** Per side of the delta:

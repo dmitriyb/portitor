@@ -97,9 +97,18 @@ This document is the practical reference: the schema by example, `allowed_signer
   },
 
   // Roles whose keys are landing-only and must never gain commit-signing trust.
-  // add-role refuses --pub for them and refuses rebinding an already-trusted key
-  // to them. Absent = every role is a signing role.
+  // add-role refuses --pub for them (with landing_queue.mechanical_merge it
+  // writes their key to merge_signers instead) and refuses rebinding an
+  // already-trusted key to them. Absent = every role is a signing role.
   "identity_only_roles": ["merger"],
+
+  // Optional. The landing queue (see "Landing queue" below). Absent = no queue,
+  // no queue precondition on merge, and no landing-key signatures.
+  "landing_queue": {
+    "lease_seconds": 120,                          // positive; 120 when absent
+    "mechanical_merge": true,                      // false when absent
+    "merge_signers": "/etc/portitor/merge_signers" // landing keys only
+  },
 
   // Optional. Checks that must be green before a merge: Actions job names or
   // commit-status contexts on the PR's head (the PAT needs Actions and Commit
@@ -125,7 +134,7 @@ This document is the practical reference: the schema by example, `allowed_signer
 ```
 
 Only **operational** fields honor env overrides (`PORTITOR_UPSTREAM_REMOTE`, `PORTITOR_UPSTREAM_SLUG`, `PORTITOR_REPOS_DIR`, `PORTITOR_REPO_ROOT`, `PORTITOR_CONFIG` for the hook-baked path).
-Gate-integrity fields (`default_branch`, `allowed_signers`, roles, rules) come solely from the file, so a stray env var can't weaken the gate.
+Gate-integrity fields (`default_branch`, `allowed_signers`, `landing_queue.merge_signers`, roles, rules) come solely from the file, so a stray env var can't weaken the gate.
 
 ## `allowed_signers`
 
@@ -141,6 +150,14 @@ The principal label is cosmetic — the role comes from the fingerprint via `rol
 
 This is the same OpenSSH `allowed_signers` format used for the release-artifact signature verification in the README's install section, but for a different namespace: commit signatures use `namespaces="git"`, release artifacts use `-n file`.
 The two are deliberately domain-separated — a key trusted for one is never implicitly trusted for the other unless the same `allowed_signers` line lists both namespaces.
+
+## Landing queue
+
+With `landing_queue` set, `pr merge` lands only the PR at the head of the queue, which a landing role joins with `pr register` (see `commands.md`). A lease is `lease_seconds`; every `register` poll refreshes it.
+
+With `mechanical_merge: true` the landing key may sign one kind of commit: a merge of the current default into the queue head's branch. The gate accepts it only when it recomputes that merge (`git merge-tree --write-tree`, git 2.38 or later), with conflicts allowed only in files declared under `content_rules.semantic`, whose records — read through their check command — must equal the record-wise merge.
+The landing key goes in `merge_signers`, never in `allowed_signers`; `add-role --pub` for an identity-only role writes it there when `mechanical_merge` is on.
+`validate-config` refuses a `merge_signers` key bound to a signing role or to no role, and a `cert-authority` line.
 
 ## Content rules
 
